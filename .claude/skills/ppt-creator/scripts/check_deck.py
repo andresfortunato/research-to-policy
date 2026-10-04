@@ -5,7 +5,8 @@
 # Seed:     none
 # Env:      python3, python-pptx
 #
-# Lints a deck against the slide grammar in ../SKILL.md:
+# Lints a deck against the slide grammar in ../SKILL.md, on any template profile
+# (the deck's own `category` tag says which: footer band, label language):
 #   title + ONE kind of content + source; <= 4 charts; no free text that reads
 #   the chart; nothing under 11 pt. On gl_deck-built slides it also checks the
 #   fixed format: Arial everywhere, title 24 pt, chart title 14 pt bold centred,
@@ -35,6 +36,7 @@ import gl_deck as G  # noqa: E402  (format constants and Arial text measurement)
 
 PT_MIN = 11
 SIDE_MAX_WORDS = 45
+FREE_KINDS = {"title", "statement", "closing"}   # slide kinds gl_deck records in <p:cSld name>
 
 # Layouts whose content is not a title/content/source slide.
 FREE_LAYOUTS = {"Title Slide", "Title Slide With Background Image", "Statement Text",
@@ -125,11 +127,36 @@ def _sizes(sh):
             if (r.font.size or p.font.size) is not None}
 
 
+def kind(slide) -> str | None:
+    """The slide kind gl_deck recorded ("content", "statement", ...), or None."""
+    name = slide._element.cSld.get("name") or ""
+    return name[3:] if name.startswith("gl:") else None
+
+
+def is_free(slide) -> bool:
+    """Not a title/content/source slide: a cover, statement or closing."""
+    k = kind(slide)
+    return k in FREE_KINDS if k else slide.slide_layout.name.strip() in FREE_LAYOUTS
+
+
+def apply_deck_profile(prs):
+    """Take the slide width from the deck and the footer band from its tag, so a
+    blank-template deck is not judged against the GL template's footer."""
+    G.SLIDE_W = Emu(prs.slide_width).inches
+    tag = prs.core_properties.category or ""
+    if tag.startswith(G.DECK_TAG):
+        fields = dict(f.split("=", 1) for f in tag.split()[1:] if "=" in f)
+        if "footer_top" in fields:
+            G.FOOTER_TOP = float(fields["footer_top"])
+        return fields.get("profile", "?")
+    return None
+
+
 def check_format(slide, roles):
-    """The fixed GL format, for slides whose shapes carry gl: roles. Title, statement
-    and closing layouts keep the template's own sizes: only font and references apply."""
+    """The fixed format, for slides whose shapes carry gl: roles. Title, statement
+    and closing slides keep their own sizes: only font and references apply."""
     errors = []
-    free = slide.slide_layout.name.strip() in FREE_LAYOUTS
+    free = is_free(slide)
     blob = []
     for r, sh in roles:
         for p, run in _runs(sh):
@@ -201,7 +228,6 @@ def check_format(slide, roles):
 
 def check_slide(slide):
     errors, warns = [], []
-    layout = slide.slide_layout.name.strip()
     roles = [(role(sh), sh) for sh in slide.shapes]
     # Decks not built by gl_deck.py: promote the top text boxes to headline and
     # chart title by position, so only the text below them counts as free text.
@@ -221,7 +247,7 @@ def check_slide(slide):
     if any(r.startswith("gl:") and sh.name.startswith("gl:") for r, sh in roles):
         errors += check_format(slide, roles)
 
-    if layout in FREE_LAYOUTS:
+    if is_free(slide):
         return errors, warns
 
     is_section = "gl:section-label" in names
@@ -271,6 +297,8 @@ def main(argv):
         sys.exit(__doc__ or "usage: check_deck.py deck.pptx [--quiet]")
     path, quiet = Path(argv[0]), "--quiet" in argv
     prs = Presentation(str(path))
+    profile = apply_deck_profile(prs)
+    print(f"profile: {profile or 'untagged (GL geometry assumed)'}\n")
     n_err = n_warn = 0
     for i, slide in enumerate(prs.slides, 1):
         errors, warns = check_slide(slide)

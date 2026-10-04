@@ -1,15 +1,23 @@
 #!/usr/bin/env python3
 # Script:   .claude/skills/ppt-creator/scripts/gl_deck.py (research-to-policy)
-# Inputs:   ../assets/GL_presentation_template.potx
+# Inputs:   ../assets/GL_presentation_template.potx (profile "gl", the default),
+#           ../assets/blank_16x9.pptx (profile "blank"), or a project's profile JSON
 # Outputs:  none (library; the caller saves the Presentation)
 # Seed:     none
 # Env:      python3, python-pptx, Pillow; Liberation Sans or Arial TTFs for text measurement
 #
-# Growth Lab deck builder on the layouts of the official GL template. Every slide
+# Deck builder with a fixed slide grammar on a template *profile*. Every slide
 # is one of a few grammars (see ../SKILL.md § Slide grammar): title, content,
 # notes, source. The builder names each shape it writes with a role ("gl:title",
 # "gl:chart", "gl:note", "gl:source", ...) so check_deck.py can verify the grammar
-# afterwards without guessing.
+# afterwards without guessing. (The "gl:" prefix is historical: it is the role
+# namespace on every profile, not a Growth Lab marker.)
+#
+# A profile (PROFILES below, or a JSON file that "extends" one) says which
+# template to open, which of its layouts each slide kind uses, which placeholder
+# — if any — holds each piece of slide text, the geometry and the label language.
+# A text slot with no placeholder is drawn as a text box at the same measured
+# position, so a blank template needs no placeholders at all.
 #
 # Format (AF, 30/09/2026, fixed for every deck): all text Arial; slide title 24 pt
 # (up to two lines); chart title 14 pt bold, centred above the chart, up to two
@@ -23,7 +31,8 @@
 #
 # Usage:
 #   import sys; sys.path.insert(0, "<skill>/scripts"); import gl_deck as D
-#   prs = D.new_deck()
+#   prs = D.new_deck()                     # GL template; or new_deck("blank", lang="en"),
+#                                          # or new_deck("slides/_template/profile.json")
 #   D.title_slide(prs, "Título", "Subtítulo", "Harvard Growth Lab | Septiembre 2026")
 #   D.chart_slide(prs, "Titular de la lámina", "Variables (eje x) vs. variables (eje y), 2025",
 #                 "output/x/deck_assets/x_bare.png", "Fuente: ...",
@@ -32,7 +41,9 @@
 
 from __future__ import annotations
 
+import copy
 import io
+import json
 import re
 import tempfile
 import zipfile
@@ -48,6 +59,103 @@ from pptx.util import Emu, Inches, Pt
 SKILL = Path(__file__).resolve().parents[1]
 TEMPLATE = SKILL / "assets" / "GL_presentation_template.potx"
 
+# ── Profiles ─────────────────────────────────────────────────────────────
+# layouts: slide kind -> layout name in the template.
+# slots:   piece of slide text -> placeholder idx on that layout; a slot that is
+#          missing (or null) is drawn as a text box instead.
+# geometry (inches): footer_top is where the template's footer band starts (or,
+#          on a template without one, the bottom margin); nothing is placed below it.
+PROFILES = {
+    "gl": {
+        "name": "gl",
+        "template": str(TEMPLATE),
+        "layouts": {"title": "Title Slide", "content": "Single Visual",
+                    "section": "Title + Blank", "statement": "Statement Text",
+                    "closing": "Closing Slide"},
+        "slots": {"title.title": 0, "title.subtitle": 10, "title.meta": 11,
+                  "content.title": 14, "content.source": 15, "content.visual": 16,
+                  "section.title": 14, "statement.text": 14},
+        "geometry": {"slide_w": 13.333, "slide_h": 7.5, "content_l": 0.47,
+                     "content_w": 12.41, "title_top": 0.27, "footer_top": 6.91},
+        "colors": {"ink": "144562", "head_fill": "144562"},   # GL navy
+        "lang": "es",
+    },
+    # A white 16:9 page with no placeholders and no footer band: every text slot
+    # is drawn. The starting point for projects that are not Growth Lab work.
+    "blank": {
+        "name": "blank",
+        "template": str(SKILL / "assets" / "blank_16x9.pptx"),
+        "layouts": {k: "Blank" for k in ("title", "content", "section", "statement",
+                                         "closing")},
+        "slots": {},
+        "geometry": {"slide_w": 13.333, "slide_h": 7.5, "content_l": 0.6,
+                     "content_w": 12.133, "title_top": 0.4, "footer_top": 7.1},
+        "colors": {"ink": "1F2A37", "head_fill": "3A4654"},   # neutral slate
+        "lang": "en",
+        "draw_closing": True,
+    },
+}
+
+# Words the builder writes itself, by deck language.
+LABELS = {
+    "es": {"note": "Notas: ", "closing": "Gracias", "chart_title": "Título completo del gráfico",
+           "subtitle": "Subtítulo del gráfico", "source": "Fuente completa"},
+    "en": {"note": "Notes: ", "closing": "Thank you", "chart_title": "Full chart title",
+           "subtitle": "Chart subtitle", "source": "Full source"},
+}
+
+# The active profile; new_deck() sets it (and the module constants derived from it).
+P: dict = {}
+
+
+def _merge(base: dict, over: dict) -> dict:
+    out = copy.deepcopy(base)
+    for k, v in over.items():
+        out[k] = _merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
+
+
+def load_profile(spec="gl") -> dict:
+    """A profile from a built-in name, a dict, or a JSON file.
+
+    A JSON (or dict) profile may say {"extends": "blank"} and override only what
+    differs; a relative "template" in a JSON file resolves against the file's folder.
+    """
+    if isinstance(spec, dict):
+        prof, here = dict(spec), Path.cwd()
+    elif str(spec) in PROFILES:
+        return copy.deepcopy(PROFILES[str(spec)])
+    else:
+        path = Path(spec).expanduser().resolve()
+        prof, here = json.loads(path.read_text(encoding="utf-8")), path.parent
+    base = load_profile(prof.pop("extends")) if "extends" in prof else {}
+    if "template" in prof:
+        prof["template"] = str((here / Path(prof["template"]).expanduser()).resolve())
+    out = _merge(base, prof)
+    missing = {"template", "layouts", "geometry"} - out.keys()
+    if missing:
+        raise ValueError(f"profile {spec!r} lacks {sorted(missing)}: extend 'gl' or 'blank'")
+    return out
+
+
+def use_profile(spec="gl", lang=None) -> dict:
+    """Make `spec` the active profile: geometry, colours and labels follow it."""
+    global P, SLIDE_W, SLIDE_H, CONTENT_L, CONTENT_W, TITLE_TOP, FOOTER_TOP
+    global INK, HEAD_FILL, NOTE_LABEL, LANG
+    P = load_profile(spec)
+    g = P["geometry"]
+    SLIDE_W, SLIDE_H = g["slide_w"], g["slide_h"]
+    CONTENT_L, CONTENT_W = g["content_l"], g["content_w"]
+    TITLE_TOP, FOOTER_TOP = g["title_top"], g["footer_top"]
+    INK = RGBColor.from_string(P["colors"]["ink"])
+    HEAD_FILL = RGBColor.from_string(P["colors"]["head_fill"])
+    LANG = lang or P.get("lang", "es")
+    if LANG not in LABELS:
+        raise ValueError(f"lang {LANG!r}: use one of {sorted(LABELS)}")
+    NOTE_LABEL = LABELS[LANG]["note"]
+    return P
+
+
 # ── Format ───────────────────────────────────────────────────────────────
 FONT = "Arial"
 PT_MIN = 11          # floor for any text
@@ -61,24 +169,19 @@ PT_SECTION = 14
 PT_STATEMENT = 32
 TITLE_MAX_LINES = 2
 CHART_TITLE_MAX_LINES = 2
-NOTE_LABEL = "Notas: "
+PT_COVER = 40        # deck title, on profiles whose title slide is drawn
+PT_COVER_SUB = 20
 
-INK = RGBColor(0x14, 0x45, 0x62)      # GL navy, as in the template's title placeholders
 TEXT = RGBColor(0x26, 0x26, 0x26)
 MUTED = RGBColor(0x59, 0x59, 0x59)
 FADED = RGBColor(0xBF, 0xBF, 0xBF)
 RULE = RGBColor(0xD9, 0xD9, 0xD9)
-HEAD_FILL = RGBColor(0x14, 0x45, 0x62)
 ZEBRA = RGBColor(0xF2, 0xF4, 0xF6)
 WHITE = RGBColor(0xFF, 0xFF, 0xFF)
 BLACK = RGBColor(0x00, 0x00, 0x00)
 
-# Geometry of the GL template (inches). Content spans the template's margins;
-# the navy footer band starts at FOOTER_TOP.
-SLIDE_W, SLIDE_H = 13.333, 7.5
-CONTENT_L, CONTENT_W = 0.47, 12.41
-TITLE_TOP = 0.27
-FOOTER_TOP = 6.91
+# Geometry (SLIDE_W, CONTENT_L, FOOTER_TOP, ...), INK, HEAD_FILL and NOTE_LABEL
+# come from the active profile: see use_profile(), called with "gl" below.
 FOOT_PAD = 0.12      # between the Fuente and the footer band
 GAP = 0.14           # between stacked blocks
 LINE = 1.2           # line height as a multiple of the point size
@@ -86,15 +189,18 @@ LINE = 1.2           # line height as a multiple of the point size
 # Internal evidence references never reach a slide or its notes. The ids are
 # collected per slide in REFS so a deck can write its own traceability file.
 EVIDENCE_RE = re.compile(
-    r"\s*\(?\b[Ee]videncias?\s*(?:n\.?\s*)?#\s*\d+(?:\s*(?:,|y|e|–|-|/)\s*#?\s*\d+)*\)?\.?")
+    r"\s*\(?\b[Ee]viden(?:cias?|ces?)\s*(?:n\.?\s*)?#\s*\d+"
+    r"(?:\s*(?:,|y|e|and|–|-|/)\s*#?\s*\d+)*\)?\.?")
 REFS: dict[int, list[str]] = {}
 
-# Layout names in the GL template (trailing spaces in the .potx are stripped).
-L_TITLE = "Title Slide"
-L_SINGLE = "Single Visual"
-L_STATEMENT = "Statement Text"
-L_TITLE_BLANK = "Title + Blank"
-L_CLOSING = "Closing Slide"
+# Each slide records its kind in its name (<p:cSld name="gl:statement">), so
+# check_deck.py can tell a statement from a content slide when both sit on the
+# same layout, as they do on a blank template.
+KINDS = ("title", "content", "section", "statement", "closing")
+# The deck records its profile in the core properties' category field.
+DECK_TAG = "ppt-creator"
+
+use_profile("gl")
 
 
 # ── Text measurement ─────────────────────────────────────────────────────
@@ -169,13 +275,21 @@ def strip_refs(text: str, slide_no: int | None = None) -> str:
 
 
 # ── Deck ────────────────────────────────────────────────────────────────
-def new_deck(template: Path = TEMPLATE):
-    """A Presentation on the GL template, with the template's sample slides removed.
+def new_deck(profile="gl", *, lang=None, template=None):
+    """A Presentation on the profile's template, with its sample slides removed.
+
+    profile: "gl" (default), "blank", a path to a profile JSON, or a dict.
+    lang: "es" or "en" — the words the builder writes ("Notas:"/"Notes:");
+    defaults to the profile's. template: overrides the profile's template file.
 
     python-pptx refuses a .potx, so the main part's content type is rewritten
     to the .pptx one in memory; the theme's major and minor fonts are set to
     Arial so inherited text is Arial too. The template file is never modified.
     """
+    if isinstance(profile, Path) and profile.suffix in (".potx", ".pptx"):
+        profile, template = "gl", profile      # the old new_deck(template) call
+    use_profile(profile, lang)
+    template = Path(template or P["template"])
     buf = io.BytesIO()
     with zipfile.ZipFile(template) as zin, zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zout:
         for item in zin.infolist():
@@ -193,6 +307,8 @@ def new_deck(template: Path = TEMPLATE):
         prs.part.drop_rel(sld_id.rId)
         prs.slides._sldIdLst.remove(sld_id)
     REFS.clear()
+    prs.core_properties.category = (f"{DECK_TAG} profile={P.get('name', '?')} "
+                                    f"footer_top={FOOTER_TOP} lang={LANG}")
     return prs
 
 
@@ -200,11 +316,12 @@ def _layout(prs, name):
     for lay in prs.slide_layouts:
         if lay.name.strip() == name:
             return lay
-    raise KeyError(f"layout {name!r} not in template")
+    raise KeyError(f"layout {name!r} not in template (profile {P.get('name')!r})")
 
 
-def _new(prs, layout_name, notes=""):
-    slide = prs.slides.add_slide(_layout(prs, layout_name))
+def _new(prs, kind, notes=""):
+    slide = prs.slides.add_slide(_layout(prs, P["layouts"][kind]))
+    slide._element.cSld.set("name", f"gl:{kind}")
     n = len(prs.slides)
     slide._gl_no = n
     if notes:
@@ -222,6 +339,24 @@ def _ph(slide, idx):
         if ph.placeholder_format.idx == idx:
             return ph
     raise KeyError(f"placeholder idx={idx} not on layout {slide.slide_layout.name!r}")
+
+
+def _slot(slide, key, role):
+    """The placeholder the profile maps `key` to, or — when it maps none — a new
+    empty text box. The caller writes the text and sets the position either way."""
+    idx = P["slots"].get(key)
+    if idx is not None:
+        sh = _ph(slide, idx)
+    else:
+        sh = slide.shapes.add_textbox(0, 0, Inches(1), Inches(1))
+    sh.name = role
+    return sh
+
+
+def _drop_slot(slide, key):
+    """Remove the placeholder behind `key`, if the profile maps one."""
+    if P["slots"].get(key) is not None:
+        _drop_ph(slide, P["slots"][key])
 
 
 def _drop_ph(slide, idx):
@@ -304,15 +439,14 @@ def _in(x):
     return Inches(x)
 
 
-def _frame(slide, title, source="", note="", *, title_idx=14, source_idx=15):
+def _frame(slide, title, source="", note=""):
     """Title on top, Notas + Fuente at the foot, measured. Returns the free band
     (left, top, width, height) in EMU between them. Drops the layout's visual
     placeholders: content is placed by the caller inside the band.
     """
     n = _no(slide)
     title = strip_refs(title, n)
-    ph = _ph(slide, title_idx)
-    ph.name = "gl:title"
+    ph = _slot(slide, "content.title", "gl:title")
     ph.text = title
     t_lines = n_lines(title, PT_TITLE, CONTENT_W)
     if t_lines > TITLE_MAX_LINES:
@@ -327,8 +461,7 @@ def _frame(slide, title, source="", note="", *, title_idx=14, source_idx=15):
     source = strip_refs(source, n)
     if source:
         s_h = block_h(source, PT_SOURCE, CONTENT_W)
-        sp = _ph(slide, source_idx)
-        sp.name = "gl:source"
+        sp = _slot(slide, "content.source", "gl:source")
         sp.text = source
         sp.left, sp.top, sp.width, sp.height = (_in(CONTENT_L), _in(bottom - s_h),
                                                 _in(CONTENT_W), _in(s_h))
@@ -339,10 +472,10 @@ def _frame(slide, title, source="", note="", *, title_idx=14, source_idx=15):
                 r.font.italic = False
         bottom -= s_h + GAP / 2
     else:
-        _drop_ph(slide, source_idx)
+        _drop_slot(slide, "content.source")
     note = strip_refs(note, n)
     if note:
-        if not note.lower().startswith("nota"):
+        if not note.lower().startswith(("nota", "note")):
             note = NOTE_LABEL + note
         n_h = block_h(note, PT_NOTE, CONTENT_W)
         _textbox(slide, "gl:note", note, (_in(CONTENT_L), _in(bottom - n_h), _in(CONTENT_W),
@@ -356,16 +489,17 @@ def _frame(slide, title, source="", note="", *, title_idx=14, source_idx=15):
     return (_in(CONTENT_L), _in(top), _in(CONTENT_W), _in(bottom - top))
 
 
-def _chart_title(slide, text, width_in=CONTENT_W):
+def _chart_title(slide, text, width_in=None):
     """The line naming the variables: 14 pt bold, centred. Returns its height (in)."""
-    lines = n_lines(text, PT_CHART_TITLE, width_in, bold=True)
+    lines = n_lines(text, PT_CHART_TITLE, width_in or CONTENT_W, bold=True)
     if lines > CHART_TITLE_MAX_LINES:
         raise ValueError(f"chart title takes {lines} lines at {PT_CHART_TITLE} pt bold (max "
                          f"{CHART_TITLE_MAX_LINES}): «{text}»")
     return lines * line_h(PT_CHART_TITLE)
 
 
-def _put_chart_title(slide, text, top_in, h_in, width_in=CONTENT_W):
+def _put_chart_title(slide, text, top_in, h_in, width_in=None):
+    width_in = width_in or CONTENT_W
     left = (SLIDE_W - width_in) / 2
     return _textbox(slide, "gl:subtitle", text, (_in(left), _in(top_in), _in(width_in), _in(h_in)),
                     size=PT_CHART_TITLE, color=TEXT, bold=True, align=PP_ALIGN.CENTER,
@@ -432,21 +566,33 @@ def _grid(box, n, gap=Inches(0.2)):
 
 
 def _content_slide(prs, title, source, note, notes):
-    s = _new(prs, L_SINGLE, notes)
+    s = _new(prs, "content", notes)
     band = _frame(s, title, source, note)
-    _drop_ph(s, 16)
+    _drop_slot(s, "content.visual")
     return s, band
 
 
 # ── Slide grammars ───────────────────────────────────────────────────────
 def title_slide(prs, title, subtitle="", metadata="", notes=""):
-    s = _new(prs, L_TITLE, notes)
-    for idx, text, role in ((0, title, "gl:title"), (10, subtitle, "gl:subtitle"),
-                            (11, metadata, "gl:meta")):
-        if text:
-            ph = _ph(s, idx)
+    s = _new(prs, "title", notes)
+    # Slots the template holds keep the template's look; the rest are drawn as a
+    # left-aligned stack from a third of the way down the slide.
+    y = SLIDE_H / 3
+    for key, text, role, size, bold, color in (
+            ("title.title", title, "gl:title", PT_COVER, True, INK),
+            ("title.subtitle", subtitle, "gl:subtitle", PT_COVER_SUB, False, MUTED),
+            ("title.meta", metadata, "gl:meta", PT_SECTION, False, MUTED)):
+        if not text:
+            continue
+        if P["slots"].get(key) is not None:
+            ph = _ph(s, P["slots"][key])
             ph.text = text
             ph.name = role
+            continue
+        h = block_h(text, size, CONTENT_W, bold)
+        _textbox(s, role, text, (_in(CONTENT_L), _in(y), _in(CONTENT_W), _in(h)),
+                 size=size, bold=bold, color=color)
+        y += h + GAP * 2
     _drop_empty(s)
     arialize(s)
     return s
@@ -463,10 +609,12 @@ def section_slide(prs, heading, items, current, notes="", subgroups=None):
     from pptx.enum.shapes import MSO_CONNECTOR, MSO_SHAPE
     from pptx.oxml.ns import qn
 
-    s = _new(prs, L_TITLE_BLANK, notes)
-    ph = _ph(s, 14)
+    s = _new(prs, "section", notes)
+    ph = _slot(s, "section.title", "gl:title")
     ph.text = heading
-    ph.name = "gl:title"
+    if P["slots"].get("section.title") is None:
+        ph.left, ph.top, ph.width = _in(CONTENT_L), _in(TITLE_TOP), _in(CONTENT_W)
+        ph.height = _in(block_h(heading, PT_TITLE, CONTENT_W))
     _style_frame(ph.text_frame, size=PT_TITLE, color=INK)
     n = len(items)
     area_l, area_w = Inches(CONTENT_L), Inches(CONTENT_W)
@@ -746,10 +894,16 @@ def image_slide(prs, title, image, source, *, subtitle="", notes="", note=""):
 
 def statement_slide(prs, text, notes=""):
     """Text is the content: one statement, a question, a transition."""
-    s = _new(prs, L_STATEMENT, notes)
-    ph = _ph(s, 14)
+    s = _new(prs, "statement", notes)
+    ph = _slot(s, "statement.text", "gl:statement")
     ph.text = text
-    ph.name = "gl:statement"
+    if P["slots"].get("statement.text") is None:
+        # drawn: the questions_slide column, alone and vertically centred
+        w = CONTENT_W - 1.6
+        h = block_h(text, PT_STATEMENT, w)
+        ph.left, ph.top = _in(CONTENT_L + 0.8), _in((FOOTER_TOP - h) / 2)
+        ph.width, ph.height = _in(w), _in(h)
+        _style_frame(ph.text_frame, size=PT_STATEMENT, color=TEXT)
     arialize(s)
     return s
 
@@ -760,8 +914,8 @@ def questions_slide(prs, questions, current=None, notes=""):
     the audience is in; without it, all are dark."""
     if not 2 <= len(questions) <= 4:
         raise ValueError("questions_slide takes 2 to 4 questions")
-    s = _new(prs, L_STATEMENT, notes)
-    _drop_ph(s, 14)
+    s = _new(prs, "statement", notes)
+    _drop_slot(s, "statement.text")
     k = len(questions)
     gap = 0.6
     w = (CONTENT_W - 1.6 - gap * (k - 1)) / k
@@ -777,7 +931,90 @@ def questions_slide(prs, questions, current=None, notes=""):
     return s
 
 
-def closing_slide(prs, notes=""):
-    s = _new(prs, L_CLOSING, notes)
+def closing_slide(prs, notes="", text=None):
+    """The template's closing slide. On a profile with "draw_closing" (blank),
+    whose closing layout is a plain page, draws `text` centred — "Thank you" /
+    "Gracias" by default."""
+    s = _new(prs, "closing", notes)
+    if P.get("draw_closing"):
+        text = text or LABELS[LANG]["closing"]
+        h = block_h(text, PT_STATEMENT, CONTENT_W, bold=True)
+        _textbox(s, "gl:statement", text,
+                 (_in(CONTENT_L), _in((FOOTER_TOP - h) / 2), _in(CONTENT_W), _in(h)),
+                 size=PT_STATEMENT, bold=True, color=INK, align=PP_ALIGN.CENTER)
     arialize(s)
     return s
+
+
+# ── Charts from the analysis pipeline (gl_save() bare PNG + _text.md sidecar) ──
+# Sidecar block names, either language, onto one set of keys.
+_SIDECAR_KEYS = {"título": "title", "titulo": "title", "title": "title",
+                 "subtítulo": "subtitle", "subtitulo": "subtitle", "subtitle": "subtitle",
+                 "fuente": "source", "source": "source", "notas": "notes", "notes": "notes"}
+
+
+def sidecar(path) -> dict:
+    """The `## Título / Subtítulo / Fuente / Notas` blocks of a gl_save() `_text.md`
+    (English headings work too), as {"title", "subtitle", "source", "notes"}."""
+    blocks, key = {}, None
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        m = re.match(r"^##\s+(.+?)\s*$", line)
+        if m:
+            key = _SIDECAR_KEYS.get(m.group(1).strip().lower(), m.group(1).strip().lower())
+            blocks[key] = []
+        elif key:
+            blocks[key].append(line)
+    return {k: "\n".join(v).strip() for k, v in blocks.items()}
+
+
+def bare_asset(png) -> tuple[Path, dict]:
+    """(bare image, sidecar) for a gl_save() export. Takes the standalone
+    `output/<theme>/<name>.png` or the bare `deck_assets/<name>_bare.png`."""
+    png = Path(png)
+    if png.parent.name != "deck_assets":
+        png = png.parent / "deck_assets" / f"{png.stem}_bare.png"
+    txt = png.with_name(png.name.replace("_bare.png", "_text.md"))
+    for p in (png, txt):
+        if not p.exists():
+            raise FileNotFoundError(f"{p} (run the chart script: gl_save() writes it)")
+    return png, sidecar(txt)
+
+
+def chart_from_sidecar(prs, png, headline, *, subtitle="notes", line=None, source=None,
+                       note="", notes=""):
+    """A chart slide from a gl_save() export, by the mapping rule in SKILL.md:
+    Título -> chart title line; Fuente -> source; Notas -> speaker notes.
+
+    headline: the slide title, written for the deck (never taken from the sidecar).
+    subtitle: where the sidecar Subtítulo goes — "notes" (default, speaker notes),
+      "line" (joins the chart title: only when it just adds units), "note" (the
+      Notas line: only when it defines a category) or "source" (after the Fuente).
+    line / source: override the chart title line / the source on the slide; the
+      sidecar's full text then moves to the speaker notes.
+    note: what a category on the chart IS (Notas line). notes: the reading.
+    """
+    img, sc = bare_asset(png)
+    lab = LABELS[LANG]
+    moved = []
+    if line is None:
+        line = sc.get("title", "")
+    elif sc.get("title"):
+        moved.append(f"{lab['chart_title']}: {sc['title']}")
+    if source is None:
+        source = sc.get("source", "")
+    elif sc.get("source"):
+        moved.append(f"{lab['source']}: {sc['source']}")
+    sub = sc.get("subtitle", "")
+    if sub:
+        if subtitle == "line":
+            line = f"{line}. {sub}" if line else sub
+        elif subtitle == "note":
+            note = f"{sub.rstrip('.')}. {note}".strip()
+        elif subtitle == "source":
+            source = f"{source.rstrip('.')}. {sub}".strip(". ")
+        elif subtitle == "notes":
+            moved.append(f"{lab['subtitle']}: {sub}")
+        else:
+            raise ValueError(f"subtitle={subtitle!r}: use 'notes', 'line', 'note' or 'source'")
+    spk = "\n\n".join(x for x in (notes.strip(), sc.get("notes", ""), *moved) if x)
+    return chart_slide(prs, headline, line, img, source, notes=spk, note=note)

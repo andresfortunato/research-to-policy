@@ -1,15 +1,15 @@
 ---
 name: ppt-creator
 description: >
-  Build Growth Lab PowerPoint decks from analysis outputs (charts, tables, notes) on the official GL
-  template, with a fixed slide grammar — title, one kind of content, source — and a linter that enforces
+  Build PowerPoint decks from analysis outputs (charts, tables, notes) on a template profile — the
+  official Growth Lab template by default, a blank 16:9 page, or a project's own template — with a fixed slide grammar — title, one kind of content, source — and a linter that enforces
   it. Use whenever the user asks to create a presentation, build or rebuild a slide deck, make a
   PowerPoint, turn analysis into slides, reformat an existing deck, or prepare a briefing ("make this
   into a deck", "slides for the meeting", "put this in PowerPoint", "reformat the ppt", "present this").
   Also use when resolving review comments on a deck, or when checking whether a deck follows the format.
 ---
 
-# PPT Creator (Growth Lab)
+# PPT Creator
 
 A deck is an argument read one slide at a time. Every slide carries **one piece of evidence** and says
 where it comes from. Nothing on the slide interprets the evidence for the audience: the reading is the
@@ -79,19 +79,48 @@ A **list** or **text** slide is fine when the content really is a list (the firm
 chain, the measures) — the grammar is about not mixing kinds, not about banning words. Parallel lists
 (the old "cards") are one list slide with 2–4 columns.
 
+## Template profiles
+
+The grammar and the format are the same on every deck; the **profile** says which template it sits on.
+
+| Profile | Template | When |
+|---|---|---|
+| `gl` (default) | `assets/GL_presentation_template.potx` — layouts *Title Slide*, *Single Visual*, *Title + Blank*, *Statement Text*, *Closing Slide* | Growth Lab work |
+| `blank` | `assets/blank_16x9.pptx` — a white 16:9 page, no placeholders, no footer band | anything else, until the project has its own template |
+| a JSON file | whatever it names | a project that owns and evolves its template |
+
+`D.new_deck()` is GL; `D.new_deck("blank", lang="en")` is blank in English; a project keeps its template
+in the repo with a profile next to it and calls `D.new_deck("slides/_template/profile.json")`:
+
+```json
+{"extends": "blank", "name": "myproject", "template": "myproject_16x9.pptx", "lang": "en"}
+```
+
+A profile maps each slide kind (`title`, `content`, `section`, `statement`, `closing`) to a layout and each
+piece of slide text (`content.title`, `content.source`, `title.subtitle`, …) to a placeholder index. A
+slot it does not map is **drawn** as a text box at the same measured position — so a template can start
+blank and gain real layouts one at a time: add the layout in PowerPoint, map its placeholders in the
+JSON, nothing else changes. `geometry.footer_top` is where the footer band (or the bottom margin) starts.
+`lang` (`es`/`en`, overridable per deck) sets the words the builder writes: `Notas:`/`Notes:`, the
+closing text. Font stays Arial on every profile — the layout is measured with Arial metrics.
+
+The builder tags the deck (`category`: profile, footer, language) and each slide (its kind), so
+`check_deck.py` lints any profile without being told which.
+
 ## Tools
 
 Everything is in this skill's folder (`~/.claude/skills/ppt-creator/`, versioned in research-to-policy):
 
 | File | What |
 |---|---|
-| `assets/GL_presentation_template.potx` | The official Growth Lab template. Decks are built **on its layouts**, never on blank slides. |
-| `scripts/gl_deck.py` | Builder: `new_deck()`, `title_slide`, `section_slide` (with `subgroups=`), `questions_slide`, `chart_slide`, `charts_slide` (2–4), `table_slide` (rows auto-fit), `list_slide`, `icon_list_slide`, `image_slide`, `statement_slide`, `closing_slide`; content slides take `note=` for the Notas line. `chart_side_slide` is kept for old decks. Every shape it writes carries a role name (`gl:title`, `gl:chart`, `gl:note`, …). |
+| `assets/GL_presentation_template.potx` | The official Growth Lab template (profile `gl`). Decks are built **on its layouts**, never on blank slides. |
+| `assets/blank_16x9.pptx` | Profile `blank`: the plain starting template for non-GL projects. |
+| `scripts/gl_deck.py` | Builder: `new_deck()`, `title_slide`, `section_slide` (with `subgroups=`), `questions_slide`, `chart_slide`, `charts_slide` (2–4), `table_slide` (rows auto-fit), `list_slide`, `icon_list_slide`, `image_slide`, `statement_slide`, `closing_slide`; content slides take `note=` for the Notas line. `chart_from_sidecar(prs, png, headline)` builds a chart slide from a `gl_save()` export by the mapping rule below; `sidecar()`/`bare_asset()` read one. `chart_side_slide` is kept for old decks. Every shape it writes carries a role name (`gl:title`, `gl:chart`, `gl:note`, …). |
 | `scripts/check_deck.py` | Linter for the grammar and the fixed format (font, sizes, centring, references), plus measured overflow, overlap and footer checks. Runs on any .pptx (role-less decks are classified by position; the format checks apply to builder-made slides). Exit 1 on errors. |
 
-Template layouts used: *Title Slide*, *Single Visual* (every content slide: the builder places title,
-content, Notas and Fuente itself), *Title + Blank* (section divider), *Statement Text* (statements and
-guiding questions), *Closing Slide*.
+On the GL profile, *Single Visual* carries every content slide (the builder places title, content,
+Notas and Fuente itself); *Title + Blank* the section divider; *Statement Text* statements and guiding
+questions.
 
 ```python
 import sys; sys.path.insert(0, str(Path.home() / ".claude/skills/ppt-creator/scripts"))
@@ -103,6 +132,10 @@ D.chart_slide(prs, "Brasil importa USD 12.780 M al año de la lista",
               note="Lista: las 46 moléculas de volumen comercial relevante del reporte final.",
               notes="Lectura: China e India proveen el 68% del glifosato ...")
 prs.save("deck.pptx")
+
+# or straight from a gl_save() export (Título -> chart title, Fuente -> source, Notas -> speaker notes)
+D.chart_from_sidecar(prs, "output/x/l07.png", "Brasil importa USD 12.780 M al año de la lista",
+                     notes="Lectura: ...")
 ```
 
 Run with `uv run --with python-pptx --with pillow python build_deck.py`.
