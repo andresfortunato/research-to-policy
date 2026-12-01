@@ -98,12 +98,20 @@ Execution operates at the **phase level**. A phase groups related tasks that oft
 
 ### Parallelization
 
-Before starting a phase, assess whether work can run in parallel. When you detect independent work, launch agent teams — it multiplies throughput without multiplying risk.
+**Default to agent-team orchestration whenever the work allows it.** Before starting a phase, check the plan's `## Phase Order + Dependencies` and each phase's **Depends on** / file-ownership set, then assess the tasks themselves. Independent work runs in parallel; sequential is the fallback you justify, not the other way round.
 
-**Detect and recommend when:**
+**Speed never buys down a human decision or a verification gate:**
+- **The orchestration plan is still approved by the researcher before launch** (agent-teams skill, step 2). One approval may cover a whole phase's fan-out; it does not cover a later phase.
+- **Escalations still stop everything.** A teammate hitting a direction-level trigger (`references/escalation-reference.md`) is the same as you hitting it: running teammates finish their current task, nothing new launches, the researcher decides.
+- **Every teammate's output passes the phase's verification gate before it counts**, and the lead re-checks it — a parallel result is not pre-verified because a teammate said so.
+- **Only parallelize what is independent per the plan.** "Never start a new phase unless the current one is verified" still binds dependent phases; it is only independent phases (neither in the other's Depends on) that may run concurrently. If the plan doesn't state dependencies, derive them from file ownership and ask before assuming independence.
+- **Shared integration work stays sequential and lead-owned** — consolidation, shared indexes, the final commit.
+
+**Parallel-eligible when:**
 - Independent phases touch different scripts or methods rules with no dependencies between them
 - Independent tasks within a phase modify non-overlapping files (e.g., per-country analyses in a cross-country panel)
-- The plan calls for comparing 2+ methodological alternatives (deflator A vs deflator B; spec X vs spec Y)
+- The plan calls for comparing 2+ methodological alternatives (deflator A vs deflator B; spec X vs spec Y) — teammates produce the comparison; **the researcher picks the winner** against the criteria agreed up front
+- Read-only support work within a sequential phase (surveying files, checking a source, a `/verify` pass on a finished artifact) — fan it out as subagents even when the phase's edits must stay serial
 
 **When detected**: Follow the agent-teams skill protocol. Each teammate receives `plan.md` + their specific phase or task scope. Teammates write outputs to `plan/plan-[name]/scratch/[task-name]/` — `scratch/`, not `output/`, because research projects use top-level `output/` for analytical artifacts (charts, tables) and a parallel-team output directory inside the plan must not collide with that. The lead consolidates results into handoff.md and updates task status. Scratch files are temporary — cleaned up when the plan is archived.
 
@@ -126,7 +134,7 @@ The plan is a living document. Implementation updates it when reality demands, b
 - Escalation trigger fires: stop, surface to user
 - Phase complete: write handoff, stop — even if context remains (clean session boundary)
 - **All phases complete**: ask user to confirm completion, write `.completed` marker (see Plan Completion below), then stop
-- Never start a new phase unless the current phase is verified
+- Never start a new phase unless the current phase is verified — independent phases launched together as one approved fan-out are the only exception (see Parallelization)
 
 After each task, briefly assess context usage. Don't start new work if you can't finish it.
 

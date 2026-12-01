@@ -32,7 +32,7 @@ The plan should explicitly define where sessions end — not "do as much as you 
 - After completing each task, assess remaining context
 - Past 60%: finish current task, write handoff, stop
 - If a task requires more than 3 debugging cycles: commit what works, document the blocker in handoff, stop
-- Never start a new phase if the current phase isn't committed and verified
+- Never start a new phase if the current phase isn't committed and verified (independent phases approved as one parallel fan-out excepted — see the implementation skill)
 
 ## Handoff Protocol
 

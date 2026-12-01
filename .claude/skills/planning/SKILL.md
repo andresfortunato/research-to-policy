@@ -71,7 +71,7 @@ If a task can't be independently verified, it's too granular — merge it up. Go
 - **Repo context summary** — how this plan fits in the codebase
 - **Integration seams** — where new code connects to existing pipelines (data sources, methods, deliverables)
 - **Verification gates per phase** — domain-shaped (sign-of-coefficients, magnitude sanity, source citation present, breakpoint alignment, row-count reconciliation), not unit tests. See `plan-structure.md` and `methods.md`'s diagnostic-counts pattern; per-artifact sanity is delegated to `/verify`.
-- **Phase order + dependencies** — what depends on what
+- **Phase order + dependencies** — what depends on what, and which phases/tasks are **parallel-eligible** (see Parallelism below)
 
 ### Actively Harmful
 - **Code snippets** — stale snapshot, the executing session reads the file anyway, creates conflicting sources of truth
@@ -109,7 +109,8 @@ A well-structured plan covers these elements, adapted to the project's needs:
 ## Phases
 ### Phase N: [Name]
 - Intent: What this accomplishes
-- Modifies/Adds: [files]
+- Depends on: [phases that must be verified first, or "none"]
+- Modifies/Adds: [files — the ownership set; parallel phases must not overlap]
 - Verification: [pass/fail gate — domain-shaped]
 - Tasks: [checkpoints with intent]
 ```
@@ -149,6 +150,26 @@ A context file might describe how `research/sources/world_bank_api.md` interacts
 The test: would an implementer need to read 5+ files to understand this system well enough to make implementation decisions? If yes, write a context summary during planning.
 
 Not every plan needs context files — only when the repo-context summary in `plan.md` isn't enough for a specific system.
+
+## Parallelism
+
+**Default to agent-team orchestration wherever the work allows it** (the `agent-teams` skill). Two places it applies, and one ordering that is never traded for speed: **the researcher's decisions and the plan's quality come first; parallelism only shortens the wall-clock between them.**
+
+### While planning: fan out the fact-gathering, never the deciding
+
+Reconnaissance is usually the slow part of planning and is usually independent — surveying how 3 sources are wrapped, reading the scripts each phase touches, drafting `context/*.md` summaries, checking what `research/methods/` already says on a topic. Run those as parallel read-only agents, each returning a summary the plan can cite. Read-only is what makes this cheap: a wrong summary costs a re-read, not a broken file.
+
+What does not fan out:
+- **Decisions.** Agents report options and evidence; they do not pick the deflator, the spec or the sample frame. A choice the brainstorm left open goes to the researcher as an Open Question — an agent's recommendation is input to that question, never a substitute for asking it.
+- **The plan's synthesis.** One session writes `plan.md` and the phase files, so constraints, decisions and seams stay mutually consistent. Agent outputs are inputs to it, not sections pasted into it.
+
+### In the plan: make parallelism visible to the implementer
+
+The implementer can only parallelize what the plan makes safe. For every phase state **Depends on** and its **file ownership set**; two phases are parallel-eligible only when neither depends on the other and their ownership sets don't overlap. Say so explicitly in `## Phase Order + Dependencies` ("2 and 3 parallel after 1; 4 needs both"). Within a phase, name independent task groups the same way (per-country runs, per-source ingests, spec A vs spec B).
+
+Do not distort the plan to manufacture parallelism. A phase split only so it can fan out — breaking one methodology call across two agents, or a shared integration seam across two owners — buys speed by spending coherence, and the implementer pays it back in reconciliation. If the honest dependency graph is a chain, the plan says so.
+
+Parallel phases must each be self-contained: an agent obeys its phase file, not `handoff.md` (see the agent-teams skill, "Patch the phase files").
 
 ## Multi-Session Plans
 
